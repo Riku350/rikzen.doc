@@ -1,0 +1,319 @@
+{
+  "entities": {
+    "Profile": {
+      "title": "Profile",
+      "description": "Authenticated user profile and personal vault preferences.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "User full display name from Google profile."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Verified Gmail or Google account email address."
+        },
+        "avatarUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048,
+          "description": "Profile picture URL from Google Auth."
+        },
+        "storageUsedBytes": {
+          "type": "number",
+          "description": "Total active and recycled storage bytes used by this user."
+        },
+        "storageQuotaBytes": {
+          "type": "number",
+          "description": "Allocated storage quota in bytes."
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark", "system"],
+          "description": "Preferred UI color theme."
+        },
+        "initializedDefaults": {
+          "type": "boolean",
+          "description": "Whether the 13 default document folders have been created."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of account profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update."
+        }
+      },
+      "required": [
+        "id",
+        "fullName",
+        "email",
+        "avatarUrl",
+        "storageUsedBytes",
+        "storageQuotaBytes",
+        "theme",
+        "initializedDefaults",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Folder": {
+      "title": "Folder",
+      "description": "User-owned document category folder (default or custom).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique folder document ID."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Display name of the folder."
+        },
+        "icon": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-z0-9\\-]+$",
+          "description": "Icon identifier for the folder."
+        },
+        "isDefault": {
+          "type": "boolean",
+          "description": "Indicates if this is one of the 13 default categories."
+        },
+        "sortOrder": {
+          "type": "number",
+          "description": "Display ordering index for folders."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the folder was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the folder was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "name",
+        "icon",
+        "isDefault",
+        "sortOrder",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Document": {
+      "title": "Document",
+      "description": "Metadata record for a private document stored in the user's vault.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique document ID."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "folderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent folder ID owned by the same user."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Custom human-readable document title."
+        },
+        "originalFilename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Sanitized original filename with extension."
+        },
+        "storagePath": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 400,
+          "pattern": "^[a-zA-Z0-9_\\-]+/[a-zA-Z0-9_\\-]+/[a-zA-Z0-9_\\-]+\\.(pdf|jpg|jpeg|png|webp|doc|docx|mp4|webm|mov)$",
+          "description": "Private server storage path: userId/folderId/documentId.ext"
+        },
+        "fileType": {
+          "type": "string",
+          "enum": [
+            "application/pdf",
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "application/msword",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "video/mp4",
+            "video/webm",
+            "video/quicktime"
+          ],
+          "description": "Validated MIME type of the uploaded file."
+        },
+        "fileExtension": {
+          "type": "string",
+          "enum": ["pdf", "jpg", "jpeg", "png", "webp", "doc", "docx", "mp4", "webm", "mov"],
+          "description": "Lowercase file extension."
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "File size in bytes (max 500MB per file)."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000,
+          "description": "Optional user notes or description for the document."
+        },
+        "isFavorite": {
+          "type": "boolean",
+          "description": "Whether the user has starred this document."
+        },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when moved to Recycle Bin, or null when active."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of upload."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last modification."
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "folderId",
+        "name",
+        "originalFilename",
+        "storagePath",
+        "fileType",
+        "fileExtension",
+        "fileSize",
+        "description",
+        "isFavorite",
+        "deletedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DocumentChunk": {
+      "title": "DocumentChunk",
+      "description": "Immutable binary chunk of an uploaded private document persisted durably in Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "documentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent document ID."
+        },
+        "chunkIndex": {
+          "type": "number",
+          "description": "Zero-based sequential index of this binary chunk."
+        },
+        "totalChunks": {
+          "type": "number",
+          "description": "Total number of chunks making up the complete file."
+        },
+        "byteLength": {
+          "type": "number",
+          "description": "Exact byte length of this chunk payload."
+        },
+        "data": {
+          "type": "string",
+          "description": "Native Firestore Bytes payload (up to 768 KB per chunk)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of chunk upload."
+        }
+      },
+      "required": [
+        "userId",
+        "documentId",
+        "chunkIndex",
+        "totalChunks",
+        "byteLength",
+        "data",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/profiles/{userId}": {
+      "schema": { "$ref": "#/entities/Profile" },
+      "description": "Strictly private user profile, storage metrics, and preferences."
+    },
+    "/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/Folder" },
+      "description": "User-owned document folders (13 default categories plus custom folders)."
+    },
+    "/documents/{documentId}": {
+      "schema": { "$ref": "#/entities/Document" },
+      "description": "User-owned document metadata records linked to durable cloud binary storage."
+    },
+    "/documents/{documentId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/DocumentChunk" },
+      "description": "Owner-only immutable binary file chunks for durable cloud persistence across deployments."
+    }
+  }
+}

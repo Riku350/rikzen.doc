@@ -1,0 +1,419 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 1 / Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Reusable Hardened Global Primitives
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidIcon(icon) {
+      return icon is string && icon.size() >= 1 && icon.size() <= 40 && icon.matches('^[a-z0-9\\-]+$');
+    }
+
+    function isValidMimeType(mime) {
+      return mime in [
+        'application/pdf',
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'application/msword',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'video/mp4',
+        'video/webm',
+        'video/quicktime'
+      ];
+    }
+
+    function isValidExtension(ext) {
+      return ext in ['pdf', 'jpg', 'jpeg', 'png', 'webp', 'doc', 'docx', 'mp4', 'webm', 'mov'];
+    }
+
+    function isExtensionMimeConsistent(ext, mime) {
+      return (ext == 'pdf' && mime == 'application/pdf') ||
+        ((ext == 'jpg' || ext == 'jpeg') && mime == 'image/jpeg') ||
+        (ext == 'png' && mime == 'image/png') ||
+        (ext == 'webp' && mime == 'image/webp') ||
+        (ext == 'doc' && mime == 'application/msword') ||
+        (ext == 'docx' && mime == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') ||
+        (ext == 'mp4' && mime == 'video/mp4') ||
+        (ext == 'webm' && mime == 'video/webm') ||
+        (ext == 'mov' && mime == 'video/quicktime');
+    }
+
+    function isValidTheme(theme) {
+      return theme in ['light', 'dark', 'system'];
+    }
+
+    function ownsFolder(folderId) {
+      return exists(/databases/$(database)/documents/folders/$(folderId)) &&
+        get(/databases/$(database)/documents/folders/$(folderId)).data.userId == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (Called on BOTH create and update)
+    // -------------------------------------------------------------------------
+    function isValidProfile(data, userId) {
+      return data.keys().hasAll([
+          'id', 'fullName', 'email', 'avatarUrl',
+          'storageUsedBytes', 'storageQuotaBytes',
+          'theme', 'initializedDefaults', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'fullName', 'email', 'avatarUrl',
+          'storageUsedBytes', 'storageQuotaBytes',
+          'theme', 'initializedDefaults', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == userId &&
+        data.id == request.auth.uid &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.avatarUrl is string && data.avatarUrl.size() <= 2048 &&
+        data.storageUsedBytes is number && data.storageUsedBytes >= 0 && data.storageUsedBytes <= 536870912000 &&
+        data.storageQuotaBytes is number && data.storageQuotaBytes > 0 && data.storageQuotaBytes <= 536870912000 &&
+        isValidTheme(data.theme) &&
+        data.initializedDefaults is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFolder(data, folderId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'name', 'icon', 'isDefault', 'sortOrder', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'name', 'icon', 'isDefault', 'sortOrder', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == folderId &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        isValidIcon(data.icon) &&
+        data.isDefault is bool &&
+        data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDocument(data, documentId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'folderId', 'name', 'originalFilename',
+          'storagePath', 'fileType', 'fileExtension', 'fileSize',
+          'description', 'isFavorite', 'deletedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'folderId', 'name', 'originalFilename',
+          'storagePath', 'fileType', 'fileExtension', 'fileSize',
+          'description', 'isFavorite', 'deletedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == documentId &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.folderId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+        data.originalFilename is string && data.originalFilename.size() >= 1 && data.originalFilename.size() <= 255 &&
+        data.storagePath is string && data.storagePath.size() >= 5 && data.storagePath.size() <= 400 &&
+        data.storagePath.matches('^[a-zA-Z0-9_\\-]+/[a-zA-Z0-9_\\-]+/[a-zA-Z0-9_\\-]+\\.(pdf|jpg|jpeg|png|webp|doc|docx|mp4|webm|mov)$') &&
+        data.storagePath == data.userId + '/' + data.folderId + '/' + data.id + '.' + data.fileExtension &&
+        isValidMimeType(data.fileType) &&
+        isValidExtension(data.fileExtension) &&
+        isExtensionMimeConsistent(data.fileExtension, data.fileType) &&
+        data.fileSize is number && data.fileSize > 0 && data.fileSize <= 524288000 &&
+        data.description is string && data.description.size() <= 1000 &&
+        data.isFavorite is bool &&
+        (data.deletedAt == null || data.deletedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDocumentChunk(data, documentId, chunkId) {
+      return data.keys().hasAll([
+          'userId', 'documentId', 'chunkIndex', 'totalChunks',
+          'byteLength', 'data', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'documentId', 'chunkIndex', 'totalChunks',
+          'byteLength', 'data', 'createdAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        isValidId(data.documentId) &&
+        data.documentId == documentId &&
+        data.chunkIndex is int &&
+        data.chunkIndex >= 0 &&
+        data.chunkIndex < 200 &&
+        data.totalChunks is int &&
+        data.totalChunks >= 1 &&
+        data.totalChunks <= 200 &&
+        data.chunkIndex < data.totalChunks &&
+        chunkId == 'c_' + string(data.chunkIndex) &&
+        data.data is bytes &&
+        data.data.size() > 0 &&
+        data.data.size() <= 768000 &&
+        data.byteLength is int &&
+        data.byteLength == data.data.size() &&
+        data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /profiles/{userId} (Strict PII Isolation)
+    // -------------------------------------------------------------------------
+    match /profiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidProfile(incoming(), userId) &&
+        incoming().email == request.auth.token.email &&
+        incoming().storageUsedBytes == 0 &&
+        incoming().storageQuotaBytes == 536870912000 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidProfile(incoming(), userId) &&
+        incoming().id == existing().id &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action: Update theme preference
+          (
+            incoming().storageQuotaBytes == existing().storageQuotaBytes &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'updatedAt'])
+          ) ||
+          // Action: Mark default folders initialized
+          (
+            incoming().storageQuotaBytes == existing().storageQuotaBytes &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['initializedDefaults', 'updatedAt'])
+          ) ||
+          // Action: Sync Google profile display info
+          (
+            incoming().storageQuotaBytes == existing().storageQuotaBytes &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'avatarUrl', 'updatedAt'])
+          ) ||
+          // Action: Recalculate storage usage bytes
+          (
+            incoming().storageQuotaBytes == existing().storageQuotaBytes &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['storageUsedBytes', 'updatedAt'])
+          ) ||
+          // Action: Upgrade existing profile quota to 500 GB
+          (
+            incoming().storageQuotaBytes == 536870912000 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['storageQuotaBytes', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /folders/{folderId}
+    // -------------------------------------------------------------------------
+    match /folders/{folderId} {
+      allow get: if isSignedIn() && isValidId(folderId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(folderId) &&
+        isValidFolder(incoming(), folderId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(folderId) &&
+        isValidFolder(incoming(), folderId) &&
+        existing().userId == request.auth.uid &&
+        incoming().id == existing().id &&
+        incoming().userId == existing().userId &&
+        incoming().isDefault == existing().isDefault &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action: Rename folder
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+          // Action: Change folder icon
+          incoming().diff(existing()).affectedKeys().hasOnly(['icon', 'updatedAt']) ||
+          // Action: Rename and change icon together
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'icon', 'updatedAt']) ||
+          // Action: Reorder folder
+          incoming().diff(existing()).affectedKeys().hasOnly(['sortOrder', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(folderId) && existing().userId == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /documents/{documentId}
+    // -------------------------------------------------------------------------
+    match /documents/{documentId} {
+      allow get: if isSignedIn() && isValidId(documentId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(documentId) &&
+        isValidDocument(incoming(), documentId) &&
+        incoming().deletedAt == null &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        ownsFolder(incoming().folderId);
+
+      allow update: if isVerifiedUser() &&
+        isValidId(documentId) &&
+        isValidDocument(incoming(), documentId) &&
+        existing().userId == request.auth.uid &&
+        incoming().id == existing().id &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Standard updates: file format and size remain immutable
+          (
+            incoming().originalFilename == existing().originalFilename &&
+            incoming().fileType == existing().fileType &&
+            incoming().fileExtension == existing().fileExtension &&
+            incoming().fileSize == existing().fileSize &&
+            (
+              // Action: Rename or edit description (active documents only)
+              (
+                existing().deletedAt == null &&
+                incoming().deletedAt == null &&
+                incoming().folderId == existing().folderId &&
+                incoming().storagePath == existing().storagePath &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'updatedAt'])
+              ) ||
+              // Action: Rename only
+              (
+                existing().deletedAt == null &&
+                incoming().deletedAt == null &&
+                incoming().folderId == existing().folderId &&
+                incoming().storagePath == existing().storagePath &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+              ) ||
+              // Action: Edit description only
+              (
+                existing().deletedAt == null &&
+                incoming().deletedAt == null &&
+                incoming().folderId == existing().folderId &&
+                incoming().storagePath == existing().storagePath &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['description', 'updatedAt'])
+              ) ||
+              // Action: Toggle favorite (active documents only)
+              (
+                existing().deletedAt == null &&
+                incoming().deletedAt == null &&
+                incoming().folderId == existing().folderId &&
+                incoming().storagePath == existing().storagePath &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['isFavorite', 'updatedAt'])
+              ) ||
+              // Action: Move to another owned folder (updates folderId and storagePath atomically)
+              (
+                existing().deletedAt == null &&
+                incoming().deletedAt == null &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'storagePath', 'updatedAt']) &&
+                ownsFolder(incoming().folderId)
+              ) ||
+              // Action: Soft delete to Recycle Bin
+              (
+                existing().deletedAt == null &&
+                incoming().deletedAt == request.time &&
+                incoming().isFavorite == false &&
+                incoming().folderId == existing().folderId &&
+                incoming().storagePath == existing().storagePath &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'isFavorite', 'updatedAt'])
+              ) ||
+              // Action: Restore from Recycle Bin (original folder still owned)
+              (
+                existing().deletedAt != null &&
+                incoming().deletedAt == null &&
+                incoming().folderId == existing().folderId &&
+                incoming().storagePath == existing().storagePath &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) &&
+                ownsFolder(incoming().folderId)
+              ) ||
+              // Action: Restore from Recycle Bin into a fallback owned folder (if original folder was deleted)
+              (
+                existing().deletedAt != null &&
+                incoming().deletedAt == null &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'folderId', 'storagePath', 'updatedAt']) &&
+                ownsFolder(incoming().folderId)
+              )
+            )
+          ) ||
+          // Action: Safe metadata repair (aligns old mismatched MIME/extension/filename with actual stored file)
+          (
+            incoming().fileSize == existing().fileSize &&
+            incoming().folderId == existing().folderId &&
+            incoming().storagePath == existing().storagePath &&
+            incoming().deletedAt == existing().deletedAt &&
+            incoming().name == existing().name &&
+            incoming().description == existing().description &&
+            incoming().isFavorite == existing().isFavorite &&
+            (
+              incoming().fileType != existing().fileType ||
+              incoming().fileExtension != existing().fileExtension ||
+              incoming().originalFilename != existing().originalFilename
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fileType', 'fileExtension', 'originalFilename', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(documentId) && existing().userId == request.auth.uid;
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /documents/{documentId}/chunks/{chunkId}
+      // Immutable owner-only binary chunks for durable cloud persistence
+      // -----------------------------------------------------------------------
+      match /chunks/{chunkId} {
+        allow get: if isSignedIn() && isValidId(documentId) && existing().userId == request.auth.uid;
+        allow list: if isSignedIn() && isValidId(documentId) && existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(documentId) &&
+          isValidDocumentChunk(incoming(), documentId, chunkId) &&
+          incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser() && isValidId(documentId) && existing().userId == request.auth.uid;
+      }
+    }
+  }
+}

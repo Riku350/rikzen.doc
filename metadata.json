@@ -1,0 +1,6 @@
+{
+  "name": "RIKZEN DOCUMENT",
+  "description": "Your Documents. Your Privacy. Always Accessible. A secure personal document vault for storing, organizing, previewing, and managing important personal files from anywhere.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

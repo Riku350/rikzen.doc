@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0B192C"/>
+  <rect x="36" y="36" width="440" height="440" rx="84" stroke="#1E3A5F" stroke-width="4" opacity="0.7"/>
+  <!-- Outer Shield / Vault Frame -->
+  <path d="M164 118H298L356 176V372C356 385.255 345.255 396 332 396H164C150.745 396 140 385.255 140 372V142C140 128.745 150.745 118 164 118Z" fill="#F8FAFC"/>
+  <!-- Folded Document Corner -->
+  <path d="M298 118V164C298 170.627 303.373 176 310 176H356L298 118Z" fill="#CBD5E1"/>
+  <!-- Vault Lock Emblem inside Document -->
+  <rect x="208" y="256" width="80" height="66" rx="14" fill="#0B192C"/>
+  <path d="M226 256V236C226 223.85 235.85 214 248 214C260.15 214 270 223.85 270 236V256" stroke="#0B192C" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="248" cy="285" r="8" fill="#3B82F6"/>
+  <rect x="245" y="290" width="6" height="14" rx="3" fill="#3B82F6"/>
+  <!-- Document header lines -->
+  <rect x="180" y="164" width="82" height="12" rx="6" fill="#0B192C" opacity="0.22"/>
+  <rect x="180" y="188" width="52" height="10" rx="5" fill="#3B82F6"/>
+</svg>
