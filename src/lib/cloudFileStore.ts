@@ -9,7 +9,11 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { createSignedUrl, type DownloadProgressSnapshot } from './api.ts';
+import {
+  createSignedUrl,
+  getAdaptiveTransferSettings,
+  type DownloadProgressSnapshot,
+} from './api.ts';
 import { db } from './firebase.ts';
 import {
   buildPreservedDownloadFilename,
@@ -22,13 +26,12 @@ import {
 /**
  * Durable Cloud Firestore binary chunk storage for RIKZEN DOCUMENT.
  *
- * Why this exists:
- * Cloud Run instances use ephemeral local disks that reset on restarts/deployments.
- * Persisting original document bytes in owner-locked Firestore chunks guarantees that
- * uploaded photos, PDFs, and documents NEVER disappear and can ALWAYS be previewed,
- * downloaded, or converted (PNG/JPG/PDF) reliably on both mobile and desktop once live.
+ * Files up to 50 MB (photos, scans, PDFs, Word docs) upload directly from the browser
+ * to Google Cloud Firestore in mobile-safe adaptive chunks (256 KB on 2G, 512 KB on 3G,
+ * 700 KB on 4G/Wi-Fi) with chunk-level resume, offline wait, and automatic retries.
+ * Files never vanish across Cloud Run restarts or live deployments.
  */
-export const CLOUD_CHUNK_SIZE_BYTES = 700 * 1024; // 700 KB raw Bytes (well under Firestore 1 MiB doc cap)
+export const CLOUD_CHUNK_SIZE_BYTES = 700 * 1024; // 700 KB max raw Bytes (well under Firestore 1 MiB doc cap)
 export const MAX_CLOUD_PERSISTED_FILE_BYTES = 50 * 1024 * 1024; // 50 MB durable cloud storage per file
 
 export class MissingVaultFileError extends Error {
@@ -46,6 +49,14 @@ export interface CloudChunkProgress {
   loadedBytes: number;
   totalBytes: number;
   percent: number;
+  speedBytesPerSec: number;
+  phase: 'uploading' | 'retrying' | 'finalizing';
+  attempt: number;
+}
+
+export interface CloudUploadResumeState {
+  chunkSizeBytes: number;
+  completedIndices: Set<number>;
 }
 
 export interface LoadedDocumentBinary {
@@ -57,9 +68,100 @@ export interface LoadedDocumentBinary {
   source: 'cache' | 'cloud' | 'server';
 }
 
+/**
+ * Verifies the actual binary magic header of a File/Blob in the browser before uploading
+ * so corrupted or spoofed files are caught immediately without wasting mobile data.
+ */
+export async function validateClientFileMagicBytes(
+  file: Blob,
+  expectedExt: AllowedExtension
+): Promise<boolean> {
+  if (file.size < 4) return false;
+  const headerBuf = await file.slice(0, 32).arrayBuffer();
+  const b = new Uint8Array(headerBuf);
+  if (b.length < 4) return false;
+
+  let detected: AllowedExtension | null = null;
+
+  // PDF: %PDF
+  if (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) {
+    detected = 'pdf';
+  }
+  // JPEG: FF D8 FF
+  else if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+    detected = 'jpg';
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  else if (
+    b.length >= 8 &&
+    b[0] === 0x89 &&
+    b[1] === 0x50 &&
+    b[2] === 0x4e &&
+    b[3] === 0x47 &&
+    b[4] === 0x0d &&
+    b[5] === 0x0a &&
+    b[6] === 0x1a &&
+    b[7] === 0x0a
+  ) {
+    detected = 'png';
+  }
+  // WEBP: RIFF....WEBP
+  else if (
+    b.length >= 12 &&
+    b[0] === 0x52 &&
+    b[1] === 0x49 &&
+    b[2] === 0x46 &&
+    b[3] === 0x46 &&
+    b[8] === 0x57 &&
+    b[9] === 0x45 &&
+    b[10] === 0x42 &&
+    b[11] === 0x50
+  ) {
+    detected = 'webp';
+  }
+  // DOC (OLE2)
+  else if (b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0) {
+    detected = 'doc';
+  }
+  // DOCX (ZIP PK)
+  else if (
+    b[0] === 0x50 &&
+    b[1] === 0x4b &&
+    (b[2] === 0x03 || b[2] === 0x05) &&
+    (b[3] === 0x04 || b[3] === 0x06)
+  ) {
+    detected = 'docx';
+  }
+  // WEBM (EBML)
+  else if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) {
+    detected = 'webm';
+  }
+  // MP4 / MOV (ISO BMFF ftyp)
+  else if (
+    b.length >= 12 &&
+    b[4] === 0x66 &&
+    b[5] === 0x74 &&
+    b[6] === 0x79 &&
+    b[7] === 0x70
+  ) {
+    const isQt = b[8] === 0x71 && b[9] === 0x74 && b[10] === 0x20 && b[11] === 0x20;
+    detected = isQt ? 'mov' : 'mp4';
+  }
+
+  if (!detected) return false;
+  if (expectedExt === 'jpg' || expectedExt === 'jpeg') return detected === 'jpg';
+  if (expectedExt === 'mp4' || expectedExt === 'mov') {
+    return detected === 'mp4' || detected === 'mov';
+  }
+  return detected === expectedExt;
+}
+
 // Lightweight LRU memory cache so opening Preview -> Download Options / Convert is instant (0 ms)
 const MAX_CACHE_BYTES = 64 * 1024 * 1024;
-const binaryCache = new Map<string, { blob: Blob; mimeType: string; ext: AllowedExtension; size: number }>();
+const binaryCache = new Map<
+  string,
+  { blob: Blob; mimeType: string; ext: AllowedExtension; size: number }
+>();
 let cachedTotalBytes = 0;
 
 function getCacheKey(docId: string, storagePath: string): string {
@@ -105,14 +207,65 @@ export function clearBinaryCache(): void {
   cachedTotalBytes = 0;
 }
 
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Upload canceled', 'AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Upload canceled', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function waitForOnlineIfOffline(signal?: AbortSignal): Promise<void> {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
+  await new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Upload canceled', 'AbortError'));
+      return;
+    }
+    const onOnline = () => {
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Upload canceled', 'AbortError'));
+    };
+    const timeout = window.setTimeout(() => {
+      cleanup();
+      reject(new Error('No internet connection. Reconnect and tap Retry to resume.'));
+    }, 20_000);
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      window.removeEventListener('online', onOnline);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    window.addEventListener('online', onOnline, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Persists a File or Blob durably into Firestore under /documents/{documentId}/chunks/c_{i}.
- * Uses native Firestore Bytes (zero base64 inflation) and parallel chunk uploads with retry.
+ * - Adaptive chunk sizes (256 KB on 2G, 512 KB on 3G, 700 KB on 4G/Wi-Fi) for Android & mobile reliability.
+ * - Supports true chunk-level resume: pass `resumeState` to skip chunks already saved before a drop.
+ * - Uses native Firestore Bytes (zero base64 inflation) with exponential backoff retries & offline wait.
  */
 export async function persistFileToCloudChunks(params: {
   documentId: string;
   userId: string;
   file: Blob;
+  resumeState?: CloudUploadResumeState;
+  onResumeStateReady?: (state: CloudUploadResumeState) => void;
   onProgress?: (snap: CloudChunkProgress) => void;
   signal?: AbortSignal;
 }): Promise<number> {
@@ -121,35 +274,106 @@ export async function persistFileToCloudChunks(params: {
     return 0;
   }
 
-  const totalChunks = Math.ceil(file.size / CLOUD_CHUNK_SIZE_BYTES);
-  const completedBytesByChunk = new Array<number>(totalChunks).fill(0);
-  let nextChunkIndex = 0;
-  let uploadedAny = false;
+  const settings = getAdaptiveTransferSettings();
+  // Keep chunkSize consistent across retries/resumes for the same file
+  const chunkSizeBytes = Math.min(
+    CLOUD_CHUNK_SIZE_BYTES,
+    Math.max(256 * 1024, params.resumeState?.chunkSizeBytes || settings.cloudChunkSizeBytes)
+  );
+  // Ensure total chunk count never exceeds Firestore security rule cap (256)
+  const effectiveChunkSize =
+    Math.ceil(file.size / chunkSizeBytes) > 256
+      ? Math.min(CLOUD_CHUNK_SIZE_BYTES, Math.ceil(file.size / 250))
+      : chunkSizeBytes;
 
-  const reportProgress = () => {
+  const totalChunks = Math.ceil(file.size / effectiveChunkSize);
+  const completedSet = params.resumeState?.completedIndices
+    ? new Set<number>(params.resumeState.completedIndices)
+    : new Set<number>();
+
+  const activeResumeState: CloudUploadResumeState = {
+    chunkSizeBytes: effectiveChunkSize,
+    completedIndices: completedSet,
+  };
+  params.onResumeStateReady?.(activeResumeState);
+
+  const completedBytesByChunk = new Array<number>(totalChunks).fill(0);
+  const pendingIndices: number[] = [];
+
+  for (let i = 0; i < totalChunks; i += 1) {
+    const start = i * effectiveChunkSize;
+    const end = Math.min(file.size, start + effectiveChunkSize);
+    const len = end - start;
+    if (completedSet.has(i)) {
+      completedBytesByChunk[i] = len;
+    } else {
+      pendingIndices.push(i);
+    }
+  }
+
+  let speedStartTime = performance.now();
+  let speedStartBytes = completedBytesByChunk.reduce((s, n) => s + n, 0);
+  let smoothedBps = 0;
+
+  const reportProgress = (phase: 'uploading' | 'retrying' | 'finalizing', attempt = 1) => {
     const loaded = completedBytesByChunk.reduce((s, n) => s + n, 0);
+    const now = performance.now();
+    const dt = (now - speedStartTime) / 1000;
+    const dbBytes = loaded - speedStartBytes;
+    if (dt >= 0.3 && dbBytes >= 0) {
+      const instant = dbBytes / dt;
+      smoothedBps = smoothedBps === 0 ? instant : smoothedBps * 0.6 + instant * 0.4;
+      speedStartTime = now;
+      speedStartBytes = loaded;
+    }
     onProgress?.({
       loadedBytes: loaded,
       totalBytes: file.size,
       percent: Math.min(99, Math.round((loaded / file.size) * 100)),
+      speedBytesPerSec: Math.round(smoothedBps),
+      phase,
+      attempt,
     });
   };
+
+  reportProgress('uploading', 1);
+
+  if (pendingIndices.length === 0) {
+    onProgress?.({
+      loadedBytes: file.size,
+      totalBytes: file.size,
+      percent: 100,
+      speedBytesPerSec: 0,
+      phase: 'finalizing',
+      attempt: 1,
+    });
+    return totalChunks;
+  }
+
+  let cursor = 0;
+  const maxAttempts = 4;
 
   const uploadSingleChunk = async (chunkIndex: number) => {
     if (signal?.aborted) {
       throw new DOMException('Upload canceled', 'AbortError');
     }
-    const start = chunkIndex * CLOUD_CHUNK_SIZE_BYTES;
-    const end = Math.min(file.size, start + CLOUD_CHUNK_SIZE_BYTES);
+    const start = chunkIndex * effectiveChunkSize;
+    const end = Math.min(file.size, start + effectiveChunkSize);
     const sliceBuffer = await file.slice(start, end).arrayBuffer();
     const uint8 = new Uint8Array(sliceBuffer);
     const chunkRef = doc(db, 'documents', documentId, 'chunks', `c_${chunkIndex}`);
 
     let lastErr: unknown;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (signal?.aborted) {
         throw new DOMException('Upload canceled', 'AbortError');
       }
+      if (attempt > 1) {
+        reportProgress('retrying', attempt);
+        await waitForOnlineIfOffline(signal);
+        await sleepWithAbort(Math.min(8000, 900 * Math.pow(2, attempt - 2)), signal);
+      }
+
       try {
         await setDoc(chunkRef, {
           userId,
@@ -160,42 +384,53 @@ export async function persistFileToCloudChunks(params: {
           data: Bytes.fromUint8Array(uint8),
           createdAt: serverTimestamp(),
         });
-        uploadedAny = true;
+        completedSet.add(chunkIndex);
         completedBytesByChunk[chunkIndex] = uint8.byteLength;
-        reportProgress();
+        reportProgress('uploading', 1);
         return;
       } catch (err) {
         lastErr = err;
-        if (attempt < 3) {
-          await new Promise((r) => window.setTimeout(r, 600 * attempt));
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        // Do not retry non-transient permission/validation errors
+        if (msg.includes('permission-denied') || msg.includes('missing or insufficient permissions')) {
+          throw new Error(
+            'Permission denied while saving document. Please sign out and sign back in with your verified Google account.'
+          );
         }
       }
     }
-    throw lastErr instanceof Error ? lastErr : new Error('Failed to save file chunk to cloud vault.');
+
+    const detail = lastErr instanceof Error ? lastErr.message : 'Network connection interrupted.';
+    throw new Error(
+      `Upload paused at chunk ${chunkIndex + 1}/${totalChunks} (${detail}). Tap Retry to resume.`
+    );
   };
 
-  const concurrency = Math.min(3, totalChunks);
-  try {
-    const workers = Array.from({ length: concurrency }, async () => {
-      while (true) {
-        if (signal?.aborted) {
-          throw new DOMException('Upload canceled', 'AbortError');
-        }
-        const idx = nextChunkIndex;
-        nextChunkIndex += 1;
-        if (idx >= totalChunks) break;
-        await uploadSingleChunk(idx);
+  const concurrency = Math.min(settings.maxParallelChunks, pendingIndices.length);
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (true) {
+      if (signal?.aborted) {
+        throw new DOMException('Upload canceled', 'AbortError');
       }
-    });
-    await Promise.all(workers);
-    onProgress?.({ loadedBytes: file.size, totalBytes: file.size, percent: 100 });
-    return totalChunks;
-  } catch (err) {
-    if (uploadedAny) {
-      void deleteDocumentCloudChunks(documentId, userId).catch(() => {});
+      const nextPos = cursor;
+      cursor += 1;
+      if (nextPos >= pendingIndices.length) break;
+      await uploadSingleChunk(pendingIndices[nextPos]);
     }
-    throw err;
-  }
+  });
+
+  await Promise.all(workers);
+
+  onProgress?.({
+    loadedBytes: file.size,
+    totalBytes: file.size,
+    percent: 99,
+    speedBytesPerSec: Math.round(smoothedBps),
+    phase: 'finalizing',
+    attempt: 1,
+  });
+
+  return totalChunks;
 }
 
 /**

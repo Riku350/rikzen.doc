@@ -61,10 +61,10 @@ const ALLOWED_EXTENSIONS = new Set([
 ]);
 
 const ALLOWED_MIME_TYPES = new Map<string, string[]>([
-  ['pdf', ['application/pdf']],
-  ['jpg', ['image/jpeg', 'image/pjpeg']],
-  ['jpeg', ['image/jpeg', 'image/pjpeg']],
-  ['png', ['image/png']],
+  ['pdf', ['application/pdf', 'application/x-pdf']],
+  ['jpg', ['image/jpeg', 'image/pjpeg', 'image/jpg']],
+  ['jpeg', ['image/jpeg', 'image/pjpeg', 'image/jpg']],
+  ['png', ['image/png', 'image/x-png']],
   ['webp', ['image/webp']],
   ['doc', ['application/msword']],
   [
@@ -72,12 +72,20 @@ const ALLOWED_MIME_TYPES = new Map<string, string[]>([
     [
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       'application/zip',
+      'application/x-zip-compressed',
     ],
   ],
   ['mp4', ['video/mp4']],
   ['webm', ['video/webm']],
   ['mov', ['video/quicktime', 'video/mp4']],
 ]);
+
+function normalizeDeclaredMime(raw: unknown): string {
+  return String(raw || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+}
 
 const EXTENSION_TO_MIME: Record<string, string> = {
   pdf: 'application/pdf',
@@ -645,7 +653,7 @@ async function startServer() {
       const documentId = String(req.body?.documentId || '').trim();
       const originalFilename = String(req.body?.originalFilename || '').trim();
       const fileSize = Number(req.body?.fileSize);
-      const declaredMime = String(req.body?.fileType || '').trim().toLowerCase();
+      const declaredMime = normalizeDeclaredMime(req.body?.fileType);
 
       if (!SAFE_ID_REGEX.test(folderId) || !SAFE_ID_REGEX.test(documentId)) {
         res.status(400).json({ error: 'Invalid folder or document identifier.' });
@@ -670,9 +678,12 @@ async function startServer() {
       if (
         declaredMime &&
         declaredMime !== 'application/octet-stream' &&
+        declaredMime !== 'binary/octet-stream' &&
         !allowedMimes.includes(declaredMime)
       ) {
-        res.status(400).json({ error: 'File MIME type does not match its extension.' });
+        res.status(400).json({
+          error: `File MIME type (${declaredMime}) does not match .${rawExt} extension.`,
+        });
         return;
       }
 
@@ -976,13 +987,17 @@ async function startServer() {
 
         const allowedMimes = ALLOWED_MIME_TYPES.get(rawExt) || [];
         const canonicalMime = EXTENSION_TO_MIME[rawExt];
+        const declaredMime = normalizeDeclaredMime(file.mimetype);
         if (
-          file.mimetype &&
-          file.mimetype !== 'application/octet-stream' &&
-          !allowedMimes.includes(file.mimetype.toLowerCase())
+          declaredMime &&
+          declaredMime !== 'application/octet-stream' &&
+          declaredMime !== 'binary/octet-stream' &&
+          !allowedMimes.includes(declaredMime)
         ) {
           await cleanupTemp();
-          res.status(400).json({ error: 'File MIME type does not match its extension.' });
+          res.status(400).json({
+            error: `File MIME type (${declaredMime}) does not match .${rawExt} extension.`,
+          });
           return;
         }
 

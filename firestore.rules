@@ -172,10 +172,10 @@ service cloud.firestore {
         data.documentId == documentId &&
         data.chunkIndex is int &&
         data.chunkIndex >= 0 &&
-        data.chunkIndex < 200 &&
+        data.chunkIndex < 256 &&
         data.totalChunks is int &&
         data.totalChunks >= 1 &&
-        data.totalChunks <= 200 &&
+        data.totalChunks <= 256 &&
         data.chunkIndex < data.totalChunks &&
         chunkId == 'c_' + string(data.chunkIndex) &&
         data.data is bytes &&
@@ -408,7 +408,11 @@ service cloud.firestore {
         allow create: if isVerifiedUser() &&
           isValidId(documentId) &&
           isValidDocumentChunk(incoming(), documentId, chunkId) &&
-          incoming().createdAt == request.time;
+          incoming().createdAt == request.time &&
+          (
+            !exists(/databases/$(database)/documents/documents/$(documentId)) ||
+            get(/databases/$(database)/documents/documents/$(documentId)).data.userId == request.auth.uid
+          );
 
         allow update: if false;
 

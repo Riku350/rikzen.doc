@@ -6,12 +6,12 @@ import {
   type StorageSummary,
 } from '../types/vault.ts';
 
-async function getBearerToken(): Promise<string> {
+async function getBearerToken(forceRefresh = false): Promise<string> {
   const user = auth.currentUser;
   if (!user) {
     throw new Error('Please sign in again to access your private vault.');
   }
-  return user.getIdToken();
+  return user.getIdToken(forceRefresh);
 }
 
 export interface UploadedFileResponse {
@@ -52,7 +52,9 @@ export interface SignedUrlResponse {
 
 export interface AdaptiveTransferSettings {
   chunkSizeBytes: number;
+  cloudChunkSizeBytes: number;
   maxParallelUploads: number;
+  maxParallelChunks: number;
   directThresholdBytes: number;
   networkLabel: string;
 }
@@ -63,36 +65,45 @@ interface NetworkInformationLike {
 }
 
 /**
- * Chooses optimal chunk size & controlled parallel upload concurrency based on network quality
- * so uploads stay fast on Wi-Fi/4G without saturating slower mobile connections.
+ * Chooses conservative mobile-safe chunk sizes & concurrency based on browser network hints
+ * without over-relying on imprecise mobile speed estimates.
  */
 export function getAdaptiveTransferSettings(): AdaptiveTransferSettings {
-  const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: NetworkInformationLike }) : null;
+  const nav =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { connection?: NetworkInformationLike })
+      : null;
   const conn = nav?.connection;
   const effectiveType = conn?.effectiveType || '';
   const saveData = Boolean(conn?.saveData);
 
   if (saveData || effectiveType === 'slow-2g' || effectiveType === '2g') {
     return {
-      chunkSizeBytes: 1 * 1024 * 1024, // 1 MB chunks
+      chunkSizeBytes: 1 * 1024 * 1024, // 1 MB server chunks
+      cloudChunkSizeBytes: 256 * 1024, // 256 KB cloud chunks for flaky 2G
       maxParallelUploads: 1,
-      directThresholdBytes: 1 * 1024 * 1024,
-      networkLabel: 'Slow connection (1 MB chunks)',
+      maxParallelChunks: 1,
+      directThresholdBytes: 4 * 1024 * 1024, // <= 4 MB direct
+      networkLabel: 'Mobile 2G · 256 KB chunks',
     };
   }
   if (effectiveType === '3g') {
     return {
-      chunkSizeBytes: 2 * 1024 * 1024, // 2 MB chunks
-      maxParallelUploads: 2,
-      directThresholdBytes: 2 * 1024 * 1024,
-      networkLabel: 'Mobile 3G (2 MB chunks)',
+      chunkSizeBytes: 2 * 1024 * 1024, // 2 MB server chunks
+      cloudChunkSizeBytes: 512 * 1024, // 512 KB cloud chunks for stable 3G
+      maxParallelUploads: 1,
+      maxParallelChunks: 2,
+      directThresholdBytes: 8 * 1024 * 1024, // <= 8 MB direct (5 MB JPG uses direct fast upload)
+      networkLabel: 'Mobile 3G · 512 KB chunks',
     };
   }
   return {
-    chunkSizeBytes: 4 * 1024 * 1024, // 4 MB chunks
-    maxParallelUploads: 3,
-    directThresholdBytes: 4 * 1024 * 1024,
-    networkLabel: 'High-speed (4 MB chunks)',
+    chunkSizeBytes: 4 * 1024 * 1024, // 4 MB server chunks
+    cloudChunkSizeBytes: 700 * 1024, // 700 KB cloud chunks for 4G/5G/Wi-Fi
+    maxParallelUploads: 2,
+    maxParallelChunks: 3,
+    directThresholdBytes: 10 * 1024 * 1024, // <= 10 MB direct
+    networkLabel: 'Auto · 700 KB chunks',
   };
 }
 
@@ -485,33 +496,99 @@ export async function uploadFileSmart(params: {
   }
 
   if (!uploadId) {
-    const token = await getBearerToken();
-    const initRes = await fetch('/api/files/uploads/init', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        folderId: params.folderId,
-        documentId: params.documentId,
-        originalFilename: params.file.name,
-        fileSize: params.file.size,
-        fileType: params.file.type || '',
-      }),
-      signal: params.signal,
-    });
-    const initData = (await initRes.json().catch(() => ({}))) as {
-      uploadId?: string;
-      receivedBytes?: number;
-      error?: string;
-    };
-    if (!initRes.ok || !initData.uploadId) {
-      throw new Error(initData.error || 'Could not start resumable upload.');
+    let initErr: unknown;
+    let initSucceeded = false;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (params.signal?.aborted) {
+        throw new DOMException('Upload canceled', 'AbortError');
+      }
+      if (attempt > 1) {
+        params.onProgress({
+          loadedBytes: 0,
+          totalBytes: params.file.size,
+          percent: 0,
+          speedBytesPerSec: 0,
+          phase: 'retrying',
+          attempt,
+        });
+        await waitForOnlineIfOffline(params.signal);
+        await sleepWithAbort(Math.min(8000, 1000 * Math.pow(2, attempt - 2)), params.signal);
+      }
+
+      try {
+        const token = await getBearerToken(attempt > 1);
+        const initRes = await fetch('/api/files/uploads/init', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            folderId: params.folderId,
+            documentId: params.documentId,
+            originalFilename: params.file.name,
+            fileSize: params.file.size,
+            fileType: params.file.type || '',
+          }),
+          signal: params.signal,
+        });
+
+        const initData = (await initRes.json().catch(() => ({}))) as {
+          uploadId?: string;
+          receivedBytes?: number;
+          error?: string;
+        };
+
+        if (initRes.ok && initData.uploadId) {
+          uploadId = initData.uploadId;
+          offset = initData.receivedBytes ?? 0;
+          params.onUploadIdCreated?.(uploadId);
+          initSucceeded = true;
+          break;
+        }
+
+        const msg =
+          initData.error ||
+          `Upload server returned HTTP ${initRes.status || 'network error'} while starting upload.`;
+        const httpErr = new HttpStatusError(msg, initRes.status, initData as Record<string, unknown>);
+        initErr = httpErr;
+
+        // Refresh token and retry once on 401; retry on transient 5xx/408/429
+        if (initRes.status === 401 && attempt === 1) {
+          continue;
+        }
+        if (!isRetryableStatus(initRes.status)) {
+          break;
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        initErr = err;
+      }
     }
-    uploadId = initData.uploadId;
-    offset = initData.receivedBytes ?? 0;
-    params.onUploadIdCreated?.(uploadId);
+
+    if (!initSucceeded) {
+      // Automatic direct-upload fallback for files <= 25 MB if resumable init failed
+      if (params.file.size <= 25 * 1024 * 1024) {
+        try {
+          speedTracker.reset(0);
+          return await uploadDirectAttempt({
+            file: params.file,
+            folderId: params.folderId,
+            documentId: params.documentId,
+            attempt: 1,
+            speedTracker,
+            onProgress: params.onProgress,
+            signal: params.signal,
+          });
+        } catch {
+          // Surface original init error if direct fallback also fails
+        }
+      }
+      throw initErr instanceof Error
+        ? initErr
+        : new Error('Unable to start upload session. Check your connection and tap Retry.');
+    }
   }
 
   speedTracker.reset(offset);
@@ -625,30 +702,53 @@ export async function uploadFileSmart(params: {
     uploadId,
   });
 
-  const token = await getBearerToken();
-  const completeRes = await fetch(`/api/files/uploads/${encodeURIComponent(uploadId)}/complete`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
-    signal: params.signal,
-  });
-  const completeData = (await completeRes.json().catch(() => ({}))) as Partial<UploadedFileResponse> & {
-    error?: string;
-  };
-  if (!completeRes.ok || !completeData.storagePath) {
-    throw new Error(completeData.error || 'Could not finalize uploaded file. Click Retry.');
+  let completeErr: unknown;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    if (params.signal?.aborted) {
+      throw new DOMException('Upload canceled', 'AbortError');
+    }
+    if (attempt > 1) {
+      await waitForOnlineIfOffline(params.signal);
+      await sleepWithAbort(1000 * attempt, params.signal);
+    }
+    try {
+      const token = await getBearerToken(attempt > 1);
+      const completeRes = await fetch(`/api/files/uploads/${encodeURIComponent(uploadId)}/complete`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: params.signal,
+      });
+      const completeData = (await completeRes.json().catch(() => ({}))) as Partial<UploadedFileResponse> & {
+        error?: string;
+      };
+      if (completeRes.ok && completeData.storagePath) {
+        params.onProgress({
+          loadedBytes: params.file.size,
+          totalBytes: params.file.size,
+          percent: 100,
+          speedBytesPerSec: speedTracker.sample(params.file.size),
+          phase: 'finalizing',
+          attempt,
+          uploadId,
+        });
+        return completeData as UploadedFileResponse;
+      }
+      completeErr = new HttpStatusError(
+        completeData.error || `Could not finalize upload (HTTP ${completeRes.status}). Tap Retry.`,
+        completeRes.status
+      );
+      if (completeRes.status !== 401 && !isRetryableStatus(completeRes.status)) {
+        break;
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      completeErr = err;
+    }
   }
 
-  params.onProgress({
-    loadedBytes: params.file.size,
-    totalBytes: params.file.size,
-    percent: 100,
-    speedBytesPerSec: speedTracker.sample(params.file.size),
-    phase: 'finalizing',
-    attempt: 1,
-    uploadId,
-  });
-
-  return completeData as UploadedFileResponse;
+  throw completeErr instanceof Error
+    ? completeErr
+    : new Error('Could not finalize uploaded file. Tap Retry.');
 }
 
 export async function createSignedUrl(params: {

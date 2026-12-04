@@ -7,6 +7,7 @@ import {
   RefreshCw,
   Trash2,
   UploadCloud,
+  WifiOff,
   X,
   XCircle,
 } from 'lucide-react';
@@ -20,11 +21,15 @@ import {
   MAX_CLOUD_PERSISTED_FILE_BYTES,
   persistFileToCloudChunks,
   putBinaryInCache,
+  validateClientFileMagicBytes,
+  type CloudUploadResumeState,
 } from '../lib/cloudFileStore.ts';
 import { createDocumentRecord } from '../lib/vaultService.ts';
 import {
   ACCEPT_FILE_INPUT,
   ALLOWED_EXTENSIONS,
+  buildPreservedDownloadFilename,
+  EXTENSION_TO_MIME,
   formatBytes,
   formatSpeed,
   generateSafeId,
@@ -44,6 +49,7 @@ interface UploadQueueItem {
   localId: string;
   documentId: string;
   resumableUploadId?: string;
+  cloudResumeState?: CloudUploadResumeState;
   file: File;
   extension: string;
   customName: string;
@@ -55,6 +61,7 @@ interface UploadQueueItem {
   speedBytesPerSec: number;
   attempt: number;
   status: 'queued' | 'uploading' | 'retrying' | 'finalizing' | 'done' | 'error' | 'canceled';
+  isValidationError?: boolean;
   error?: string;
 }
 
@@ -85,12 +92,28 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [queue, setQueue] = useState<UploadQueueItem[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [isUploadingAll, setIsUploadingAll] = useState(false);
+  const [isOffline, setIsOffline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine === false : false
+  );
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortMapRef = useRef<Map<string, AbortController>>(new Map());
+  const inFlightIdsRef = useRef<Set<string>>(new Set());
   const queueRef = useRef<UploadQueueItem[]>([]);
   queueRef.current = queue;
 
   const transferSettings = getAdaptiveTransferSettings();
+
+  useEffect(() => {
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -102,6 +125,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     } else {
       abortMapRef.current.forEach((ctrl) => ctrl.abort());
       abortMapRef.current.clear();
+      inFlightIdsRef.current.clear();
       setQueue([]);
       setIsUploadingAll(false);
     }
@@ -134,7 +158,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     const pendingNames = new Set(queueRef.current.map((q) => q.customName.toLowerCase()));
     const targetFolder = selectedFolderId || folders[0]?.id || '';
     let plannedBytes = queueRef.current
-      .filter((q) => q.status === 'queued' || q.status === 'uploading' || q.status === 'retrying')
+      .filter(
+        (q) =>
+          q.status === 'queued' ||
+          q.status === 'uploading' ||
+          q.status === 'retrying' ||
+          (q.status === 'error' && !q.isValidationError)
+      )
       .reduce((sum, q) => sum + q.file.size, 0);
 
     const nextItems: UploadQueueItem[] = incoming.map((file) => {
@@ -145,19 +175,25 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       const exceedsQuota = plannedBytes + file.size > remainingBytes;
 
       let status: UploadQueueItem['status'] = 'queued';
+      let isValidationError = false;
       let error: string | undefined;
 
       if (!isSupported) {
         status = 'error';
-        error = 'Unsupported format. Use PDF, JPG, JPEG, PNG, WEBP, DOC, DOCX, MP4, WEBM, or MOV.';
+        isValidationError = true;
+        error =
+          'Unsupported format. Allowed: JPG, JPEG, PNG, WEBP, PDF, DOC, DOCX, MP4, WEBM, MOV.';
       } else if (isEmpty) {
         status = 'error';
+        isValidationError = true;
         error = 'This file is empty (0 bytes).';
       } else if (isTooLarge) {
         status = 'error';
+        isValidationError = true;
         error = `File exceeds the ${formatBytes(MAX_FILE_SIZE_BYTES)} per-file limit.`;
       } else if (exceedsQuota) {
         status = 'error';
+        isValidationError = true;
         error = `Not enough storage space remaining (${formatBytes(remainingBytes)} free).`;
       } else {
         plannedBytes += file.size;
@@ -177,6 +213,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         speedBytesPerSec: 0,
         attempt: 1,
         status,
+        isValidationError,
         error,
       };
     });
@@ -185,7 +222,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   };
 
   const updateItem = (localId: string, patch: Partial<UploadQueueItem>) => {
-    setQueue((prev) => prev.map((item) => (item.localId === localId ? { ...item, ...patch } : item)));
+    setQueue((prev) =>
+      prev.map((item) => (item.localId === localId ? { ...item, ...patch } : item))
+    );
   };
 
   const removeItem = (localId: string) => {
@@ -195,8 +234,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       ctrl.abort();
       abortMapRef.current.delete(localId);
     }
-    if (target?.resumableUploadId && target.status !== 'done') {
-      void cancelResumableUpload(target.resumableUploadId);
+    inFlightIdsRef.current.delete(localId);
+    if (target && target.status !== 'done') {
+      if (target.resumableUploadId) {
+        void cancelResumableUpload(target.resumableUploadId);
+      }
+      if (target.cloudResumeState && target.cloudResumeState.completedIndices.size > 0) {
+        void deleteDocumentCloudChunks(target.documentId, uid);
+      }
     }
     setQueue((prev) => prev.filter((item) => item.localId !== localId));
   };
@@ -207,23 +252,36 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       ctrl.abort();
       abortMapRef.current.delete(localId);
     }
+    inFlightIdsRef.current.delete(localId);
     updateItem(localId, {
       status: 'canceled',
       speedBytesPerSec: 0,
-      error: 'Upload canceled. Click Retry to resume.',
+      error: 'Upload paused. Tap Resume to continue from where it stopped.',
     });
   };
 
   const uploadSingleItem = async (itemId: string): Promise<boolean> => {
     const current = queueRef.current.find((q) => q.localId === itemId);
-    if (!current) return false;
+    if (!current || current.status === 'done' || current.isValidationError) return false;
+    if (inFlightIdsRef.current.has(itemId)) return false;
 
     const targetFolderId = current.folderId || selectedFolderId;
     if (!targetFolderId) {
-      updateItem(itemId, { status: 'error', error: 'Select a destination folder.' });
+      updateItem(itemId, { status: 'error', error: 'Select a destination folder first.' });
       return false;
     }
 
+    const typedExt = current.extension as AllowedExtension;
+    if (!ALLOWED_EXTENSIONS.includes(typedExt)) {
+      updateItem(itemId, {
+        status: 'error',
+        isValidationError: true,
+        error: 'Unsupported file format.',
+      });
+      return false;
+    }
+
+    inFlightIdsRef.current.add(itemId);
     const controller = new AbortController();
     abortMapRef.current.set(itemId, controller);
     updateItem(itemId, {
@@ -232,36 +290,94 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       speedBytesPerSec: 0,
     });
 
-    const shouldPersistInCloud = current.file.size <= MAX_CLOUD_PERSISTED_FILE_BYTES;
-    let serverLoaded = 0;
-    let cloudLoaded = 0;
-    let latestSpeed = 0;
-    let latestAttempt = 1;
-    let latestPhase: 'uploading' | 'retrying' | 'finalizing' = 'uploading';
-
-    const reportCombinedProgress = () => {
-      const totalWeight = shouldPersistInCloud ? current.file.size * 2 : current.file.size;
-      const doneWeight = shouldPersistInCloud ? serverLoaded + cloudLoaded : serverLoaded;
-      const pct = Math.min(99, Math.round((doneWeight / Math.max(1, totalWeight)) * 100));
-      const shownLoaded = shouldPersistInCloud
-        ? Math.min(current.file.size, Math.round((serverLoaded + cloudLoaded) / 2))
-        : serverLoaded;
-      updateItem(itemId, {
-        progress: pct,
-        loadedBytes: shownLoaded,
-        speedBytesPerSec: latestSpeed,
-        attempt: latestAttempt,
-        status:
-          latestPhase === 'retrying'
-            ? 'retrying'
-            : latestPhase === 'finalizing'
-              ? 'finalizing'
-              : 'uploading',
-      });
-    };
+    const useDirectCloudVault = current.file.size <= MAX_CLOUD_PERSISTED_FILE_BYTES;
 
     try {
-      const serverPromise = uploadFileSmart({
+      // 1. Verify actual binary file signature before consuming mobile bandwidth
+      const validHeader = await validateClientFileMagicBytes(current.file, typedExt);
+      if (!validHeader) {
+        updateItem(itemId, {
+          status: 'error',
+          isValidationError: true,
+          speedBytesPerSec: 0,
+          error: `File content does not match a valid .${typedExt.toUpperCase()} file.`,
+        });
+        return false;
+      }
+
+      if (useDirectCloudVault) {
+        // Fast, mobile-resilient, permanent Cloud Firestore chunked upload (256 KB / 512 KB / 700 KB chunks)
+        // Works directly on Android Chrome, iOS Safari, 2G/3G/4G/5G/Wi-Fi with true chunk-level resume.
+        const canonicalMime = EXTENSION_TO_MIME[typedExt];
+        const storagePath = `${uid}/${targetFolderId}/${current.documentId}.${typedExt}`;
+        const originalFilename = buildPreservedDownloadFilename(
+          current.file.name,
+          current.file.name,
+          typedExt
+        );
+
+        await persistFileToCloudChunks({
+          documentId: current.documentId,
+          userId: uid,
+          file: current.file,
+          resumeState: current.cloudResumeState,
+          signal: controller.signal,
+          onResumeStateReady: (resumeState) => {
+            updateItem(itemId, { cloudResumeState: resumeState });
+          },
+          onProgress: (snap) => {
+            updateItem(itemId, {
+              progress: snap.percent,
+              loadedBytes: snap.loadedBytes,
+              speedBytesPerSec: snap.speedBytesPerSec,
+              attempt: snap.attempt,
+              status:
+                snap.phase === 'retrying'
+                  ? 'retrying'
+                  : snap.phase === 'finalizing'
+                    ? 'finalizing'
+                    : 'uploading',
+            });
+          },
+        });
+
+        const latest = queueRef.current.find((q) => q.localId === itemId) ?? current;
+        await createDocumentRecord({
+          id: current.documentId,
+          userId: uid,
+          folderId: targetFolderId,
+          name: latest.customName.trim() || stripExtension(current.file.name) || 'Document',
+          originalFilename,
+          storagePath,
+          fileType: canonicalMime,
+          fileExtension: typedExt,
+          fileSize: current.file.size,
+          description: latest.description.trim(),
+        });
+
+        // Cache locally for instant 0ms Preview / Download right after upload
+        putBinaryInCache(
+          current.documentId,
+          storagePath,
+          current.file,
+          canonicalMime,
+          typedExt
+        );
+
+        updateItem(itemId, {
+          status: 'done',
+          progress: 100,
+          loadedBytes: current.file.size,
+          speedBytesPerSec: 0,
+          cloudResumeState: undefined,
+          resumableUploadId: undefined,
+          error: undefined,
+        });
+        return true;
+      }
+
+      // Huge files (> 50 MB up to 500 MB): Server-side resumable chunked upload
+      const uploaded = await uploadFileSmart({
         file: current.file,
         folderId: targetFolderId,
         documentId: current.documentId,
@@ -271,28 +387,20 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           updateItem(itemId, { resumableUploadId: uploadId });
         },
         onProgress: (snap) => {
-          serverLoaded = snap.loadedBytes;
-          latestSpeed = snap.speedBytesPerSec;
-          latestAttempt = snap.attempt;
-          latestPhase = snap.phase;
-          reportCombinedProgress();
+          updateItem(itemId, {
+            progress: snap.percent,
+            loadedBytes: snap.loadedBytes,
+            speedBytesPerSec: snap.speedBytesPerSec,
+            attempt: snap.attempt,
+            status:
+              snap.phase === 'retrying'
+                ? 'retrying'
+                : snap.phase === 'finalizing'
+                  ? 'finalizing'
+                  : 'uploading',
+          });
         },
       });
-
-      const cloudPromise = shouldPersistInCloud
-        ? persistFileToCloudChunks({
-            documentId: current.documentId,
-            userId: uid,
-            file: current.file,
-            signal: controller.signal,
-            onProgress: (snap) => {
-              cloudLoaded = snap.loadedBytes;
-              reportCombinedProgress();
-            },
-          })
-        : Promise.resolve(0);
-
-      const [uploaded] = await Promise.all([serverPromise, cloudPromise]);
 
       if (uploaded.storageSummary && onStorageSummaryUpdate) {
         onStorageSummaryUpdate(uploaded.storageSummary);
@@ -312,16 +420,6 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         description: latest.description.trim(),
       });
 
-      // Cache locally for instant 0ms Preview / Download right after upload
-      putBinaryInCache(
-        current.documentId,
-        uploaded.storagePath,
-        current.file,
-        uploaded.fileType,
-        uploaded.fileExtension
-      );
-
-      abortMapRef.current.delete(itemId);
       updateItem(itemId, {
         status: 'done',
         progress: 100,
@@ -332,57 +430,68 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       });
       return true;
     } catch (err) {
-      abortMapRef.current.delete(itemId);
-      if (shouldPersistInCloud) {
-        void deleteDocumentCloudChunks(current.documentId, uid).catch(() => {});
-      }
       if (err instanceof DOMException && err.name === 'AbortError') {
         updateItem(itemId, {
           status: 'canceled',
           speedBytesPerSec: 0,
-          error: 'Upload canceled. Click Retry to resume.',
+          error: 'Upload paused. Tap Resume to continue.',
         });
         return false;
       }
+      // Keep completed chunks intact so clicking Retry/Resume skips already-uploaded chunks
       updateItem(itemId, {
         status: 'error',
         speedBytesPerSec: 0,
-        error: err instanceof Error ? err.message : 'Upload interrupted. Click Retry to resume.',
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Upload interrupted. Check your connection and tap Retry.',
       });
       return false;
+    } finally {
+      abortMapRef.current.delete(itemId);
+      inFlightIdsRef.current.delete(itemId);
     }
   };
 
   /**
    * Controlled parallel upload worker pool:
-   * Uploads up to maxParallelUploads (1–3 depending on network speed) simultaneously
-   * so multiple photos finish quickly without saturating mobile connections.
+   * Uploads queued, canceled, AND retryable failed files safely without overwhelming mobile 2G/3G.
+   * Always resets isUploadingAll in `finally` so the Upload button never gets stuck.
    */
   const handleStartUpload = async () => {
     const runnableIds = queueRef.current
-      .filter((q) => q.status === 'queued' || q.status === 'canceled')
+      .filter(
+        (q) =>
+          q.status === 'queued' ||
+          q.status === 'canceled' ||
+          (q.status === 'error' && !q.isValidationError)
+      )
       .map((q) => q.localId);
     if (runnableIds.length === 0) return;
 
     setIsUploadingAll(true);
     let successCount = 0;
-    let cursor = 0;
-    const concurrency = Math.min(
-      getAdaptiveTransferSettings().maxParallelUploads,
-      runnableIds.length
-    );
+    try {
+      let cursor = 0;
+      const concurrency = Math.min(
+        getAdaptiveTransferSettings().maxParallelUploads,
+        runnableIds.length
+      );
 
-    const worker = async () => {
-      while (cursor < runnableIds.length) {
-        const idx = cursor;
-        cursor += 1;
-        const ok = await uploadSingleItem(runnableIds[idx]);
-        if (ok) successCount += 1;
-      }
-    };
+      const worker = async () => {
+        while (cursor < runnableIds.length) {
+          const idx = cursor;
+          cursor += 1;
+          const ok = await uploadSingleItem(runnableIds[idx]);
+          if (ok) successCount += 1;
+        }
+      };
 
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    setIsUploadingAll(false);
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    } finally {
+      setIsUploadingAll(false);
+    }
 
     if (successCount > 0) {
       onUploadComplete(successCount);
@@ -390,14 +499,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   };
 
   const handleRetrySingle = async (item: UploadQueueItem) => {
-    const ext = item.extension;
-    if (
-      !ALLOWED_EXTENSIONS.includes(ext as AllowedExtension) ||
-      item.file.size > MAX_FILE_SIZE_BYTES ||
-      item.file.size === 0
-    ) {
-      return;
-    }
+    if (item.isValidationError || item.status === 'done') return;
     const ok = await uploadSingleItem(item.localId);
     if (ok) {
       onUploadComplete(1);
@@ -407,19 +509,48 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const applyFolderToQueued = (newFolderId: string) => {
     setSelectedFolderId(newFolderId);
     setQueue((prev) =>
-      prev.map((item) => (item.status === 'queued' ? { ...item, folderId: newFolderId } : item))
+      prev.map((item) =>
+        item.status === 'queued' ||
+        item.status === 'canceled' ||
+        (item.status === 'error' && !item.isValidationError)
+          ? { ...item, folderId: newFolderId }
+          : item
+      )
     );
   };
 
-  const queuedCount = queue.filter((q) => q.status === 'queued' || q.status === 'canceled').length;
+  const queuedCount = queue.filter(
+    (q) => q.status === 'queued' || q.status === 'canceled'
+  ).length;
+  const retryableErrorCount = queue.filter(
+    (q) => q.status === 'error' && !q.isValidationError
+  ).length;
+  const actionableCount = queuedCount + retryableErrorCount;
+  const activeCount = queue.filter(
+    (q) => q.status === 'uploading' || q.status === 'retrying' || q.status === 'finalizing'
+  ).length;
   const doneCount = queue.filter((q) => q.status === 'done').length;
+  const busy = isUploadingAll || activeCount > 0;
+
+  const getPrimaryActionLabel = (): string => {
+    if (busy) return 'Uploading...';
+    if (queuedCount > 0 && retryableErrorCount > 0) {
+      return `Upload & Retry (${actionableCount})`;
+    }
+    if (retryableErrorCount > 0 && queuedCount === 0) {
+      return `Retry Failed (${retryableErrorCount})`;
+    }
+    return `Upload${queuedCount > 0 ? ` (${queuedCount})` : ''}`;
+  };
 
   const getStatusLabel = (item: UploadQueueItem): string => {
     switch (item.status) {
       case 'queued':
         return 'Ready';
       case 'uploading':
-        return item.resumableUploadId ? 'Uploading chunks' : 'Uploading';
+        return item.cloudResumeState?.completedIndices.size || item.resumableUploadId
+          ? 'Uploading chunks'
+          : 'Uploading';
       case 'retrying':
         return `Retrying (${item.attempt}/4)`;
       case 'finalizing':
@@ -427,7 +558,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       case 'done':
         return 'Uploaded';
       case 'canceled':
-        return 'Canceled';
+        return 'Paused';
       case 'error':
         return 'Failed';
     }
@@ -463,6 +594,15 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {isOffline && (
+            <div className="flex items-center gap-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-200">
+              <WifiOff className="h-4 w-4 shrink-0" />
+              <span>
+                You are offline. Uploads will pause safely and can resume once your internet reconnects.
+              </span>
+            </div>
+          )}
+
           {/* Folder / Category Selector */}
           <div>
             <label
@@ -475,8 +615,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               id="upload-category-select"
               value={selectedFolderId}
               onChange={(e) => applyFolderToQueued(e.target.value)}
-              disabled={isUploadingAll}
-              className="mt-1.5 w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#07101D] px-3.5 py-2.5 text-sm font-medium text-[#0B192C] dark:text-white focus:border-[#2563EB] focus:outline-none"
+              disabled={busy}
+              className="mt-1.5 w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#07101D] px-3.5 py-2.5 text-sm font-medium text-[#0B192C] dark:text-white focus:border-[#2563EB] focus:outline-none disabled:opacity-60"
             >
               {folders.map((folder) => (
                 <option key={folder.id} value={folder.id}>
@@ -527,7 +667,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               Select Files or Drag &amp; Drop
             </p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              JPG, JPEG, PNG, WEBP, PDF, DOC, DOCX, MP4, WEBM, MOV · Resumable upload
+              JPG, JPEG, PNG, WEBP, PDF, DOC, DOCX, MP4, WEBM, MOV · Resumable cloud upload
             </p>
           </div>
 
@@ -547,7 +687,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
               <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800">
                 {queue.map((item) => {
-                  const canEdit = item.status === 'queued' || item.status === 'canceled';
+                  const canEdit =
+                    item.status === 'queued' ||
+                    item.status === 'canceled' ||
+                    (item.status === 'error' && !item.isValidationError);
                   const isActive =
                     item.status === 'uploading' ||
                     item.status === 'retrying' ||
@@ -555,6 +698,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   const isImg = isImageExtension(item.extension);
                   const isVid = isVideoExtension(item.extension);
                   const speedText = formatSpeed(item.speedBytesPerSec);
+                  const hasPartialProgress =
+                    Boolean(item.cloudResumeState?.completedIndices.size) ||
+                    Boolean(item.resumableUploadId);
 
                   return (
                     <div key={item.localId} className="p-3.5 space-y-2.5">
@@ -585,7 +731,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                                 />
                                 <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                                   <span className="truncate font-mono tabular-nums">
-                                    {(item.extension || 'FILE').toUpperCase()} · {formatBytes(item.file.size)} · {getStatusLabel(item)}
+                                    {(item.extension || 'FILE').toUpperCase()} ·{' '}
+                                    {item.loadedBytes > 0 && item.status !== 'queued'
+                                      ? `${formatBytes(item.loadedBytes)} / ${formatBytes(item.file.size)}`
+                                      : formatBytes(item.file.size)}{' '}
+                                    · {getStatusLabel(item)}
                                   </span>
                                   {!item.showNote && (
                                     <button
@@ -648,20 +798,18 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                               onClick={() => cancelItemUpload(item.localId)}
                               className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-rose-600 cursor-pointer"
                             >
-                              Cancel
+                              Pause
                             </button>
                           )}
                           {(item.status === 'error' || item.status === 'canceled') &&
-                            ALLOWED_EXTENSIONS.includes(item.extension as AllowedExtension) &&
-                            item.file.size > 0 &&
-                            item.file.size <= MAX_FILE_SIZE_BYTES && (
+                            !item.isValidationError && (
                               <button
                                 type="button"
                                 onClick={() => void handleRetrySingle(item)}
                                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-semibold text-[#0B192C] dark:text-white hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                               >
                                 <RefreshCw className="h-3 w-3" />
-                                {item.resumableUploadId ? 'Resume' : 'Retry'}
+                                {hasPartialProgress ? 'Resume' : 'Retry'}
                               </button>
                             )}
                           {item.status === 'done' && (
@@ -704,8 +852,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                       )}
 
                       {item.error && (
-                        <p className="flex items-center gap-1.5 text-xs font-medium text-rose-600 dark:text-rose-400">
-                          <XCircle className="h-3.5 w-3.5 shrink-0" />
+                        <p className="flex items-start gap-1.5 text-xs font-medium text-rose-600 dark:text-rose-400">
+                          <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                           <span>{item.error}</span>
                         </p>
                       )}
@@ -724,21 +872,21 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             onClick={onClose}
             className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition cursor-pointer"
           >
-            {doneCount > 0 && queuedCount === 0 ? 'Done' : 'Close'}
+            {doneCount > 0 && actionableCount === 0 ? 'Done' : 'Close'}
           </button>
 
           <button
             type="button"
             onClick={() => void handleStartUpload()}
-            disabled={isUploadingAll || queuedCount === 0}
+            disabled={busy || actionableCount === 0}
             className="inline-flex items-center gap-2 rounded-xl bg-[#0B192C] dark:bg-white px-5 py-2.5 text-sm font-semibold text-white dark:text-[#0B192C] hover:opacity-90 transition cursor-pointer whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <UploadCloud className="h-4 w-4" />
-            <span>
-              {isUploadingAll
-                ? 'Uploading...'
-                : `Upload${queuedCount > 0 ? ` (${queuedCount})` : ''}`}
-            </span>
+            {retryableErrorCount > 0 && queuedCount === 0 && !busy ? (
+              <RefreshCw className="h-4 w-4" />
+            ) : (
+              <UploadCloud className="h-4 w-4" />
+            )}
+            <span>{getPrimaryActionLabel()}</span>
           </button>
         </div>
       </div>
